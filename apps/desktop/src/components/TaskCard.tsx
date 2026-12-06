@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  ExternalLink,
   File,
   FileArchive,
   FileCode,
@@ -18,7 +19,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useState } from "react";
-import { revealInFolder, type VeloxClient } from "../lib/api";
+import { openFile, revealInFolder, type VeloxClient } from "../lib/api";
 import { formatBytes, formatEta, formatSpeed } from "../lib/format";
 import { normalizeSegments } from "../lib/segments";
 import { useTaskStore } from "../store/useTaskStore";
@@ -240,6 +241,21 @@ export function TaskCard({ item, client }: TaskCardProps) {
               >
                 <Link2 className="w-3.5 h-3.5" />
                 <span>Fix Link</span>
+              </button>
+            )}
+
+            {isCompleted && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openFile(task.file_path).catch(() => {});
+                }}
+                title="Open downloaded file"
+                className="w-7 h-7 rounded-lg flex items-center justify-center transition-fast hover:bg-emerald-500/15 hover:text-emerald-500"
+                style={{ color: "var(--accent-complete)" }}
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
               </button>
             )}
 

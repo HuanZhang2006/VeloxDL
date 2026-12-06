@@ -4,6 +4,7 @@ import { testAuthenticatedConnection } from "../lib/rpc";
 async function initOptions() {
   const form = document.getElementById("options-form") as HTMLFormElement;
   const enabledEl = document.getElementById("enabled") as HTMLInputElement;
+  const floatingEl = document.getElementById("showVideoFloatingButton") as HTMLInputElement;
   const portEl = document.getElementById("rpcPort") as HTMLInputElement;
   const minSizeEl = document.getElementById("minSizeMb") as HTMLInputElement;
   const tokenEl = document.getElementById("rpcToken") as HTMLInputElement;
@@ -14,6 +15,7 @@ async function initOptions() {
 
   const cfg = await loadConfig();
   enabledEl.checked = cfg.enabled;
+  floatingEl.checked = cfg.showVideoFloatingButton;
   portEl.value = String(cfg.rpcPort);
   minSizeEl.value = String(Number((cfg.minFileSizeBytes / (1024 * 1024)).toFixed(2)));
   tokenEl.value = cfg.rpcToken;
@@ -22,6 +24,7 @@ async function initOptions() {
 
   const collectForm = (): ExtensionConfig => ({
     enabled: enabledEl.checked,
+    showVideoFloatingButton: floatingEl.checked,
     rpcPort: Number(portEl.value) || 16800,
     rpcToken: tokenEl.value.trim(),
     minFileSizeBytes: Math.max(0, Math.round((Number(minSizeEl.value) || 0) * 1024 * 1024)),

@@ -68,6 +68,13 @@ export async function resolveRpcConnection(): Promise<RpcConnectionInfo> {
   };
 }
 
+export async function openFile(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("open_file", { path });
+  }
+}
+
 export async function revealInFolder(path: string): Promise<void> {
   if (isTauriRuntime()) {
     const { invoke } = await import("@tauri-apps/api/core");

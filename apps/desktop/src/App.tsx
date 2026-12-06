@@ -90,7 +90,16 @@ export function App() {
               } else if (msg.type === "progress") {
                 applyProgress(msg.total_speed_bps, msg.tasks);
               } else if (msg.type === "task_updated") {
+                const existed = Boolean(useTaskStore.getState().tasks[msg.task.id]);
                 upsertTask(msg.task, msg.chunks);
+                if (
+                  !existed &&
+                  (msg.task.status === "queued" ||
+                    msg.task.status === "downloading" ||
+                    msg.task.status === "probing")
+                ) {
+                  useTaskStore.getState().setActiveTab("downloading");
+                }
               } else if (msg.type === "task_removed") {
                 removeTask(msg.task_id);
               }

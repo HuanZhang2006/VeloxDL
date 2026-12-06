@@ -5,7 +5,15 @@ import {
   shouldInterceptDownload,
   type SniffedStream,
 } from "../lib/filter";
-import { checkDaemonHealth, pushDownloadToVelox } from "../lib/rpc";
+import {
+  checkDaemonHealth,
+  probeMediaViaVelox,
+  pushDownloadToVelox,
+  type MediaFormatOption,
+  type MediaInfo,
+  type SendDownloadPayload,
+} from "../lib/rpc";
+import { buildMediaTaskPayload } from "../lib/videoOverlay";
 
 const tabStreams = new Map<number, SniffedStream[]>();
 
@@ -17,6 +25,21 @@ async function buildCookieHeader(url: string): Promise<string | undefined> {
   } catch {
     return undefined;
   }
+}
+
+async function buildBrowserHeaders(url: string, referer?: string): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (referer) {
+    headers.Referer = referer;
+  }
+  if (typeof navigator !== "undefined" && navigator.userAgent) {
+    headers["User-Agent"] = navigator.userAgent;
+  }
+  const cookie = await buildCookieHeader(url);
+  if (cookie) {
+    headers.Cookie = cookie;
+  }
+  return headers;
 }
 
 async function updateBadge(tabId: number): Promise<void> {
@@ -78,18 +101,7 @@ async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promi
     // Download may not be pauseable yet; continue safely.
   }
 
-  const headers: Record<string, string> = {};
-  if (item.referrer) {
-    headers.Referer = item.referrer;
-  }
-  if (typeof navigator !== "undefined" && navigator.userAgent) {
-    headers["User-Agent"] = navigator.userAgent;
-  }
-  const cookieHeader = await buildCookieHeader(targetUrl);
-  if (cookieHeader) {
-    headers.Cookie = cookieHeader;
-  }
-
+  const headers = await buildBrowserHeaders(targetUrl, item.referrer || undefined);
   const leafFilename = item.filename
     ? item.filename.split(/[/\\]/).pop() || undefined
     : undefined;
@@ -98,6 +110,7 @@ async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promi
     url: targetUrl,
     filename: leafFilename,
     headers,
+    bring_to_front: true,
   });
 
   if (pushed.ok) {
@@ -165,32 +178,76 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-// 3. Message API for Popup & Options UI
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+// 3. Message API for Popup, Options, and Video Floating Overlay Content Script
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "GET_TAB_STREAMS") {
     const tabId = Number(message.tabId);
     sendResponse({ streams: tabStreams.get(tabId) ?? [] });
     return false;
   }
 
+  if (message?.type === "GET_FLOATING_CONFIG") {
+    void (async () => {
+      const cfg = await loadConfig();
+      sendResponse({ showVideoFloatingButton: cfg.showVideoFloatingButton });
+    })();
+    return true;
+  }
+
+  if (message?.type === "PROBE_MEDIA_PAGE") {
+    void (async () => {
+      const pageUrl = String(message.url || sender.tab?.url || "");
+      const config = await loadConfig();
+      const headers = await buildBrowserHeaders(pageUrl, pageUrl);
+      const res = await probeMediaViaVelox(config, pageUrl, headers);
+      sendResponse(res);
+    })();
+    return true;
+  }
+
+  if (message?.type === "START_MEDIA_DOWNLOAD") {
+    void (async () => {
+      const config = await loadConfig();
+      const media = message.media as MediaInfo | undefined;
+      const option = message.option as MediaFormatOption | undefined;
+      const directPayload = message.directPayload as SendDownloadPayload | undefined;
+
+      if (media && option) {
+        const headers = await buildBrowserHeaders(media.webpage_url, media.webpage_url);
+        const payload = buildMediaTaskPayload(media, option, headers);
+        const res = await pushDownloadToVelox(config, payload);
+        sendResponse(res);
+        return;
+      }
+
+      if (directPayload) {
+        const headers = await buildBrowserHeaders(directPayload.url, message.referer);
+        const res = await pushDownloadToVelox(config, {
+          ...directPayload,
+          headers: { ...headers, ...directPayload.headers },
+          bring_to_front: true,
+        });
+        sendResponse(res);
+        return;
+      }
+
+      sendResponse({ ok: false, error: "Invalid download payload" });
+    })();
+    return true;
+  }
+
   if (message?.type === "SEND_STREAM_TO_VELOX") {
     void (async () => {
       const stream = message.stream as SniffedStream;
       const config = await loadConfig();
-      const headers: Record<string, string> = {};
-      if (stream.referer) headers.Referer = stream.referer;
-      if (typeof navigator !== "undefined" && navigator.userAgent) {
-        headers["User-Agent"] = navigator.userAgent;
-      }
-      const cookie = await buildCookieHeader(stream.url);
-      if (cookie) headers.Cookie = cookie;
-
+      const headers = await buildBrowserHeaders(stream.url, stream.referer);
       const safeTitle = stream.pageTitle?.trim();
       const result = await pushDownloadToVelox(config, {
         url: stream.url,
         filename: safeTitle ? `${safeTitle}.mp4` : undefined,
         headers,
         kind_override: stream.kind === "hls" ? "hls" : undefined,
+        bring_to_front: true,
         meta: safeTitle ? { title: safeTitle } : undefined,
       });
       sendResponse(result);

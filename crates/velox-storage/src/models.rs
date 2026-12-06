@@ -223,6 +223,8 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub auto_start: bool,
     pub auto_resume_on_start: bool,
+    #[serde(default)]
+    pub auto_open_on_complete: bool,
     pub rpc_port: u16,
     pub ytdlp_path: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
@@ -245,6 +247,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             auto_start: false,
             auto_resume_on_start: false,
+            auto_open_on_complete: false,
             rpc_port: 16800,
             ytdlp_path: None,
             ffmpeg_path: None,

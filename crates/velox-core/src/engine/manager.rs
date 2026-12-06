@@ -152,6 +152,14 @@ impl DownloadManager {
         self.events.subscribe()
     }
 
+    /// Broadcast an updated task state (used by external pipelines such as DASH FFmpeg muxing).
+    pub fn emit_task_updated(&self, task: TaskRecord, chunks: Vec<ChunkRecord>) {
+        let _ = self.events.send(EngineEvent::TaskUpdated {
+            task: Box::new(task),
+            chunks,
+        });
+    }
+
     pub async fn http_client(&self) -> reqwest::Client {
         self.client.read().await.clone()
     }

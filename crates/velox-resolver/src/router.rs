@@ -224,6 +224,8 @@ impl SmartRouter {
             .repo()
             .insert_task(parent_task.clone(), Vec::new())
             .await?;
+        self.manager
+            .emit_task_updated(parent_task.clone(), Vec::new());
 
         // Orchestrate parallel video + audio downloads in background, then mux via FFmpeg.
         let manager = self.manager.clone();
@@ -251,12 +253,15 @@ impl SmartRouter {
                 let _ = manager
                     .repo()
                     .update_task_status(
-                        parent_clone.id,
+                        parent_clone.id.clone(),
                         TaskStatus::Error,
                         Some(velox_storage::sanitize_text(&err.to_string())),
                         None,
                     )
                     .await;
+                if let Ok((updated, chunks)) = manager.get_task(&parent_clone.id).await {
+                    manager.emit_task_updated(updated, chunks);
+                }
             }
         });
 
@@ -380,6 +385,7 @@ async fn run_dash_mux_pipeline(
         .stage_logs
         .push("Muxing video + audio losslessly via FFmpeg (-c copy)".to_string());
     manager.repo().update_task(parent.clone()).await?;
+    manager.emit_task_updated(parent.clone(), Vec::new());
 
     mux_video_audio(
         &ffmpeg_path,
@@ -408,7 +414,8 @@ async fn run_dash_mux_pipeline(
         .meta
         .stage_logs
         .push("Lossless FFmpeg muxing completed".to_string());
-    manager.repo().update_task(parent).await?;
+    manager.repo().update_task(parent.clone()).await?;
+    manager.emit_task_updated(parent, Vec::new());
 
     Ok(())
 }

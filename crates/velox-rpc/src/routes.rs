@@ -192,12 +192,16 @@ pub struct CreateTaskPayload {
     pub video_url: Option<String>,
     #[serde(default)]
     pub audio_url: Option<String>,
+    /// When true, brings the desktop window to the foreground after creating the task.
+    #[serde(default)]
+    pub bring_to_front: bool,
 }
 
 pub async fn create_task(
     State(state): State<AppState>,
     Json(payload): Json<CreateTaskPayload>,
 ) -> Result<(StatusCode, Json<TaskRecord>), ApiError> {
+    let bring_to_front = payload.bring_to_front;
     if let (Some(video_url), Some(audio_url)) = (payload.video_url, payload.audio_url) {
         let filename = payload
             .filename
@@ -217,6 +221,11 @@ pub async fn create_task(
                 meta: payload.meta,
             })
             .await?;
+        if bring_to_front {
+            if let Some(ref hook) = state.on_focus_window {
+                hook();
+            }
+        }
         return Ok((StatusCode::CREATED, Json(task)));
     }
 
@@ -237,6 +246,12 @@ pub async fn create_task(
             min_split_size: None,
         })
         .await?;
+
+    if bring_to_front {
+        if let Some(ref hook) = state.on_focus_window {
+            hook();
+        }
+    }
 
     Ok((StatusCode::CREATED, Json(task)))
 }
@@ -349,6 +364,7 @@ pub struct PatchSettingsPayload {
     pub close_to_tray: Option<bool>,
     pub auto_start: Option<bool>,
     pub auto_resume_on_start: Option<bool>,
+    pub auto_open_on_complete: Option<bool>,
     pub rpc_port: Option<u16>,
     #[serde(default)]
     pub ytdlp_path: Option<Option<PathBuf>>,
@@ -391,6 +407,9 @@ pub async fn patch_settings(
     if let Some(v) = patch.auto_resume_on_start {
         current.auto_resume_on_start = v;
     }
+    if let Some(v) = patch.auto_open_on_complete {
+        current.auto_open_on_complete = v;
+    }
     if let Some(v) = patch.rpc_port {
         current.rpc_port = v;
     }
@@ -422,4 +441,11 @@ pub async fn update_sidecar_ytdlp(
     let url_override = payload.and_then(|p| p.0.url_override);
     let info = state.router.update_ytdlp(url_override.as_deref()).await?;
     Ok(Json(info))
+}
+
+pub async fn focus_window(State(state): State<AppState>) -> StatusCode {
+    if let Some(ref hook) = state.on_focus_window {
+        hook();
+    }
+    StatusCode::NO_CONTENT
 }

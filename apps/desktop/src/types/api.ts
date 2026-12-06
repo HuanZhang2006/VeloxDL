@@ -139,6 +139,7 @@ export interface AppSettings {
   close_to_tray: boolean;
   auto_start: boolean;
   auto_resume_on_start: boolean;
+  auto_open_on_complete: boolean;
   rpc_port: number;
   ytdlp_path?: string | null;
   ffmpeg_path?: string | null;

@@ -6,6 +6,7 @@ async function initPopup() {
   const statusDot = document.getElementById("status-dot") as HTMLSpanElement;
   const statusText = document.getElementById("status-text") as HTMLSpanElement;
   const toggleEnabled = document.getElementById("toggle-enabled") as HTMLInputElement;
+  const toggleFloating = document.getElementById("toggle-floating") as HTMLInputElement;
   const listEl = document.getElementById("stream-list") as HTMLDivElement;
   const feedbackEl = document.getElementById("feedback") as HTMLSpanElement;
   const openOptions = document.getElementById("open-options") as HTMLAnchorElement;
@@ -20,6 +21,14 @@ async function initPopup() {
   toggleEnabled.addEventListener("change", async () => {
     await saveConfig({ enabled: toggleEnabled.checked });
     feedbackEl.textContent = toggleEnabled.checked ? "Takeover enabled" : "Takeover paused";
+  });
+
+  toggleFloating.checked = config.showVideoFloatingButton;
+  toggleFloating.addEventListener("change", async () => {
+    await saveConfig({ showVideoFloatingButton: toggleFloating.checked });
+    feedbackEl.textContent = toggleFloating.checked
+      ? "Video button enabled"
+      : "Video button hidden";
   });
 
   const health = await checkDaemonHealth(config, 1000);

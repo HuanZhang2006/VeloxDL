@@ -207,6 +207,21 @@ export function SettingsView({ client }: SettingsViewProps) {
             className="accent-indigo-500 w-4 h-4"
           />
         </label>
+
+        <label className="flex items-center justify-between gap-4 cursor-pointer">
+          <div>
+            <div className="text-xs font-medium">Open File Automatically After Download</div>
+            <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              Launch completed files with your system default app (off by default)
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(settings.auto_open_on_complete)}
+            onChange={(e) => patch({ auto_open_on_complete: e.target.checked })}
+            className="accent-indigo-500 w-4 h-4"
+          />
+        </label>
       </section>
 
       {/* 2. Network & Engine */}

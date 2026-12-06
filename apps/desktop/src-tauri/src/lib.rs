@@ -1,16 +1,21 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
 use velox_core::{DownloadManager, EngineEvent, SqliteRepo, TaskStatus};
 use velox_resolver::{SidecarManager, SmartRouter};
-use velox_rpc::{default_token_path, load_or_create_token, start_rpc_server, RpcServerHandle};
+use velox_rpc::{
+    default_token_path, load_or_create_token, start_rpc_server_with_hooks, FocusWindowHook,
+    RpcServerHandle,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RpcConnectionInfo {
@@ -29,6 +34,17 @@ struct EmbeddedBackend {
 #[tauri::command]
 fn get_rpc_connection(state: State<'_, EmbeddedBackend>) -> RpcConnectionInfo {
     state.connection.clone()
+}
+
+#[tauri::command]
+fn open_file(app: AppHandle, path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("File does not exist: {path}"));
+    }
+    app.opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -243,6 +259,11 @@ pub fn run() {
             let token_path = default_token_path();
             let token = load_or_create_token(&token_path)?;
 
+            let app_handle_for_focus = app.handle().clone();
+            let focus_hook: FocusWindowHook = Arc::new(move || {
+                focus_main_window(&app_handle_for_focus);
+            });
+
             let (manager, rpc_handle, port) = tauri::async_runtime::block_on(async {
                 let repo = SqliteRepo::open(&db_path)
                     .await
@@ -258,15 +279,48 @@ pub fn run() {
                 );
 
                 // Bind preferred port (default 16800); fall back to OS-assigned ephemeral port if occupied.
-                let rpc = match start_rpc_server(router.clone(), settings.rpc_port, token.clone())
-                    .await
+                let rpc = match start_rpc_server_with_hooks(
+                    router.clone(),
+                    settings.rpc_port,
+                    token.clone(),
+                    Some(Arc::clone(&focus_hook)),
+                )
+                .await
                 {
                     Ok(h) => h,
-                    Err(_) => start_rpc_server(router, 0, token.clone()).await?,
+                    Err(_) => {
+                        start_rpc_server_with_hooks(router, 0, token.clone(), Some(focus_hook))
+                            .await?
+                    }
                 };
                 let bound_port = rpc.addr.port();
                 Ok::<_, std::io::Error>((manager, rpc, bound_port))
             })?;
+
+            // Optional auto-open completed downloads using OS default application (off by default).
+            let mut complete_rx = manager.subscribe();
+            let auto_open_mgr = manager.clone();
+            let auto_open_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut opened_ids: HashSet<String> = HashSet::new();
+                while let Ok(evt) = complete_rx.recv().await {
+                    if let EngineEvent::TaskUpdated { task, .. } = evt {
+                        if task.status == TaskStatus::Completed
+                            && auto_open_mgr.settings().await.auto_open_on_complete
+                            && opened_ids.insert(task.id.clone())
+                        {
+                            let path_str = task.file_path.to_string_lossy().to_string();
+                            if task.file_path.exists() {
+                                if let Err(err) =
+                                    auto_open_app.opener().open_path(&path_str, None::<&str>)
+                                {
+                                    tracing::warn!(error = %err, "auto-open completed file failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
 
             let connection = RpcConnectionInfo {
                 port,
@@ -311,6 +365,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_rpc_connection,
+            open_file,
             reveal_in_folder
         ]);
 

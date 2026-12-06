@@ -2,6 +2,7 @@ use axum::middleware;
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use velox_resolver::SmartRouter;
@@ -10,11 +11,14 @@ use crate::auth::auth_and_origin_middleware;
 use crate::routes;
 use crate::ws;
 
+pub type FocusWindowHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub router: SmartRouter,
     pub token: String,
     pub port: u16,
+    pub on_focus_window: Option<FocusWindowHook>,
 }
 
 /// Construct the authenticated Axum router for VeloxDL local RPC.
@@ -47,6 +51,7 @@ pub fn build_rpc_router(state: AppState) -> Router {
             "/api/v1/sidecars/update",
             post(routes::update_sidecar_ytdlp),
         )
+        .route("/api/v1/window/focus", post(routes::focus_window))
         .route("/api/v1/ws", get(ws::ws_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -77,6 +82,16 @@ pub async fn start_rpc_server(
     port: u16,
     token: String,
 ) -> std::io::Result<RpcServerHandle> {
+    start_rpc_server_with_hooks(router, port, token, None).await
+}
+
+/// Bind and launch the local RPC server with an optional desktop window focus callback.
+pub async fn start_rpc_server_with_hooks(
+    router: SmartRouter,
+    port: u16,
+    token: String,
+    on_focus_window: Option<FocusWindowHook>,
+) -> std::io::Result<RpcServerHandle> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener = TcpListener::bind(bind_addr).await?;
     let actual_addr = listener.local_addr()?;
@@ -85,6 +100,7 @@ pub async fn start_rpc_server(
         router,
         token: token.clone(),
         port: actual_addr.port(),
+        on_focus_window,
     };
     let app = build_rpc_router(state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

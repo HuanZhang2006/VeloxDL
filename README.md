@@ -128,6 +128,7 @@ pnpm --dir apps/extension build
 6. Once connected:
    - Downloads above the configured threshold (default 1 MB) are automatically handed off to VeloxDL with `Referer`, `User-Agent`, and `Cookie` headers forwarded.
    - If VeloxDL is offline, downloads fall back gracefully to the browser without interruption.
+   - An IDM-style floating **Download Video** button appears on video pages, analyzing available qualities via `yt-dlp` (with **Best** recommendation) and jumping straight into VeloxDL to download when clicked.
    - `.m3u8` and `.mpd` media streams are sniffed per tab with a badge counter and one-click send from the extension popup.
 
 ---
