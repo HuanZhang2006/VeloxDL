@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use velox_core::{
     compute_file_checksum, ChecksumAlgo, CreateTaskRequest, DownloadManager, ReplaceSourceRequest,
-    SqliteRepo, TaskKind, TaskStatus, DEFAULT_MIN_SPLIT_SIZE,
+    ResilienceConfig, SqliteRepo, TaskKind, TaskStatus, DEFAULT_MIN_SPLIT_SIZE,
 };
 
 type Aes128CbcEnc = cbc::Encryptor<Aes128>;
@@ -862,6 +862,430 @@ high/index.m3u8
     assert!(
         state.seg3_attempts.load(Ordering::Acquire) >= 2,
         "segment 3 should have failed once with 500 and retried successfully"
+    );
+
+    let actual_sha = compute_file_checksum(&finished.file_path, ChecksumAlgo::Sha256)
+        .await
+        .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_l2_read_idle_timeout_evicts_blackhole_and_resumes() {
+    let (payload, expected_sha) = make_deterministic_payload(6 * 1024 * 1024);
+    let blackholed_once = Arc::new(AtomicBool::new(false));
+    let requested_starts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let app = Router::new().route(
+        "/blackhole.bin",
+        get({
+            let payload = Arc::clone(&payload);
+            let blackholed_once = Arc::clone(&blackholed_once);
+            let requested_starts = Arc::clone(&requested_starts);
+            move |headers: HeaderMap| {
+                let payload = Arc::clone(&payload);
+                let blackholed_once = Arc::clone(&blackholed_once);
+                let requested_starts = Arc::clone(&requested_starts);
+                async move {
+                    let total = payload.len();
+                    let (start, end) = parse_range(&headers, total).unwrap_or((0, total - 1));
+                    let is_probe = start == 0 && end == 0;
+
+                    if !is_probe {
+                        requested_starts.lock().unwrap().push(start);
+                    }
+
+                    // First real worker starting at 0 sends 128 KiB and then blackholes forever (no FIN/RST).
+                    if !is_probe && start == 0 && !blackholed_once.swap(true, Ordering::AcqRel) {
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                        let p = Arc::clone(&payload);
+                        tokio::spawn(async move {
+                            let first_part = Bytes::copy_from_slice(&p[0..128 * 1024]);
+                            let _ = tx.send(Ok(first_part)).await;
+                            // Simulate silent NAT/network blackhole: keep sender alive forever without closing.
+                            let _hold = tx;
+                            std::future::pending::<()>().await;
+                        });
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .body(Body::from_stream(stream))
+                            .unwrap();
+                    }
+
+                    let body = stream_slice(payload, start, end, Duration::ZERO, None);
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        )
+                        .body(body)
+                        .unwrap()
+                }
+            }
+        }),
+    );
+
+    let addr = start_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = SqliteRepo::open(dir.path().join("l2.db")).await.unwrap();
+    let resilience = ResilienceConfig {
+        read_idle_timeout: Duration::from_millis(450),
+        ..ResilienceConfig::default()
+    };
+    let manager = DownloadManager::with_resilience(repo, resilience)
+        .await
+        .unwrap();
+
+    let task = manager
+        .create_task(CreateTaskRequest {
+            url: format!("http://{addr}/blackhole.bin"),
+            filename: Some("blackhole.bin".into()),
+            save_dir: Some(dir.path().to_path_buf()),
+            headers: BTreeMap::new(),
+            threads: Some(2),
+            speed_limit_bps: None,
+            checksum_algo: Some(ChecksumAlgo::Sha256),
+            checksum_expected: Some(expected_sha.clone()),
+            kind_override: None,
+            meta: Default::default(),
+            min_split_size: None,
+        })
+        .await
+        .unwrap();
+
+    let finished = manager.wait_for_task(&task.id).await.unwrap();
+    assert_eq!(finished.status, TaskStatus::Completed);
+    assert!(
+        manager.task_stall_evictions(&task.id) >= 1,
+        "L2 read-idle timeout must detect and evict the blackholed socket"
+    );
+    assert!(
+        requested_starts.lock().unwrap().contains(&(128 * 1024)),
+        "worker must flush buffered 128 KiB and resume from exact byte offset 131072"
+    );
+
+    let actual_sha = compute_file_checksum(&finished.file_path, ChecksumAlgo::Sha256)
+        .await
+        .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_l3_stall_watchdog_evicts_trickle_and_skips_when_rate_limited() {
+    // Part A: Unthrottled trickling connection (~4.5 KiB/s < 16 KiB/s) must be evicted & rebuilt.
+    let (payload_a, expected_sha_a) = make_deterministic_payload(5 * 1024 * 1024);
+    let trickled_once = Arc::new(AtomicBool::new(false));
+
+    // Part B: Intentionally rate-limited (10 KiB/s < 16 KiB/s) task must NEVER be false-killed.
+    let (payload_b, expected_sha_b) = make_deterministic_payload(24 * 1024);
+    let part_b_data_requests = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new()
+        .route(
+            "/trickle.bin",
+            get({
+                let payload = Arc::clone(&payload_a);
+                let trickled_once = Arc::clone(&trickled_once);
+                move |headers: HeaderMap| {
+                    let payload = Arc::clone(&payload);
+                    let trickled_once = Arc::clone(&trickled_once);
+                    async move {
+                        let total = payload.len();
+                        let (start, end) = parse_range(&headers, total).unwrap_or((0, total - 1));
+                        let is_probe = start == 0 && end == 0;
+
+                        if !is_probe && !trickled_once.swap(true, Ordering::AcqRel) {
+                            let (tx, rx) =
+                                tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                            let p = Arc::clone(&payload);
+                            tokio::spawn(async move {
+                                let mut cur = start;
+                                // Send 1 KiB every 220ms (~4.5 KiB/s) to trip L3 Stall Watchdog.
+                                while cur <= end {
+                                    let next = (cur + 1024 - 1).min(end);
+                                    let slice = Bytes::copy_from_slice(&p[cur..=next]);
+                                    if tx.send(Ok(slice)).await.is_err() {
+                                        return;
+                                    }
+                                    cur = next + 1;
+                                    tokio::time::sleep(Duration::from_millis(220)).await;
+                                }
+                            });
+                            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{total}"),
+                                )
+                                .body(Body::from_stream(stream))
+                                .unwrap();
+                        }
+
+                        let body = stream_slice(payload, start, end, Duration::ZERO, None);
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .body(body)
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/throttled.bin",
+            get({
+                let payload = Arc::clone(&payload_b);
+                let data_reqs = Arc::clone(&part_b_data_requests);
+                move |headers: HeaderMap| {
+                    let payload = Arc::clone(&payload);
+                    let data_reqs = Arc::clone(&data_reqs);
+                    async move {
+                        let total = payload.len();
+                        let (start, end) = parse_range(&headers, total).unwrap_or((0, total - 1));
+                        let is_probe = start == 0 && end == 0;
+                        if !is_probe {
+                            data_reqs.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                        let p = Arc::clone(&payload);
+                        tokio::spawn(async move {
+                            let mut cur = start;
+                            while cur <= end {
+                                let next = (cur + 2048 - 1).min(end);
+                                if tx
+                                    .send(Ok(Bytes::copy_from_slice(&p[cur..=next])))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                cur = next + 1;
+                            }
+                        });
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+    let addr = start_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = SqliteRepo::open(dir.path().join("l3.db")).await.unwrap();
+    let resilience = ResilienceConfig {
+        stall_window: Duration::from_millis(400),
+        min_healthy_bps: 16 * 1024,
+        ..ResilienceConfig::default()
+    };
+    let manager = DownloadManager::with_resilience(repo, resilience)
+        .await
+        .unwrap();
+
+    // Part A: Trickle must trigger L3 stall watchdog and finish cleanly.
+    let task_a = manager
+        .create_task(CreateTaskRequest {
+            url: format!("http://{addr}/trickle.bin"),
+            filename: Some("trickle.bin".into()),
+            save_dir: Some(dir.path().to_path_buf()),
+            headers: BTreeMap::new(),
+            threads: Some(1),
+            speed_limit_bps: None,
+            checksum_algo: None,
+            checksum_expected: None,
+            kind_override: None,
+            meta: Default::default(),
+            min_split_size: None,
+        })
+        .await
+        .unwrap();
+
+    let done_a = manager.wait_for_task(&task_a.id).await.unwrap();
+    assert_eq!(done_a.status, TaskStatus::Completed);
+    assert!(
+        manager.task_stall_evictions(&task_a.id) >= 1,
+        "L3 stall watchdog must evict unthrottled trickling connection"
+    );
+    assert_eq!(
+        compute_file_checksum(&done_a.file_path, ChecksumAlgo::Sha256)
+            .await
+            .unwrap(),
+        expected_sha_a
+    );
+
+    // Part B: Rate-limited task (10 KiB/s < 16 KiB/s floor) must NEVER be evicted by watchdog.
+    let task_b = manager
+        .create_task(CreateTaskRequest {
+            url: format!("http://{addr}/throttled.bin"),
+            filename: Some("throttled.bin".into()),
+            save_dir: Some(dir.path().to_path_buf()),
+            headers: BTreeMap::new(),
+            threads: Some(1),
+            speed_limit_bps: Some(10 * 1024),
+            checksum_algo: None,
+            checksum_expected: None,
+            kind_override: Some(TaskKind::HttpMulti),
+            meta: Default::default(),
+            min_split_size: None,
+        })
+        .await
+        .unwrap();
+
+    let done_b = manager.wait_for_task(&task_b.id).await.unwrap();
+    assert_eq!(done_b.status, TaskStatus::Completed);
+    assert_eq!(
+        manager.task_stall_evictions(&task_b.id),
+        0,
+        "L3 stall watchdog MUST pause when rate limiting is active"
+    );
+    assert_eq!(
+        part_b_data_requests.load(Ordering::Acquire),
+        1,
+        "rate-limited transfer must complete in a single uninterrupted connection"
+    );
+    assert_eq!(
+        compute_file_checksum(&done_b.file_path, ChecksumAlgo::Sha256)
+            .await
+            .unwrap(),
+        expected_sha_b
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_l4_wake_network_reset_rebuilds_client_and_resumes() {
+    let (payload, expected_sha) = make_deterministic_payload(6 * 1024 * 1024);
+    let post_wake = Arc::new(AtomicBool::new(false));
+    let post_wake_starts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let app = Router::new().route(
+        "/wake.bin",
+        get({
+            let payload = Arc::clone(&payload);
+            let post_wake = Arc::clone(&post_wake);
+            let post_wake_starts = Arc::clone(&post_wake_starts);
+            move |headers: HeaderMap| {
+                let payload = Arc::clone(&payload);
+                let post_wake = Arc::clone(&post_wake);
+                let post_wake_starts = Arc::clone(&post_wake_starts);
+                async move {
+                    let total = payload.len();
+                    let (start, end) = parse_range(&headers, total).unwrap_or((0, total - 1));
+                    let is_probe = start == 0 && end == 0;
+
+                    if !is_probe && post_wake.load(Ordering::Acquire) {
+                        post_wake_starts.lock().unwrap().push(start);
+                    }
+
+                    let delay = if is_probe || post_wake.load(Ordering::Acquire) {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(18)
+                    };
+                    let body = stream_slice(payload, start, end, delay, None);
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_LENGTH, (end - start + 1).to_string())
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        )
+                        .body(body)
+                        .unwrap()
+                }
+            }
+        }),
+    );
+
+    let addr = start_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = SqliteRepo::open(dir.path().join("l4.db")).await.unwrap();
+    let resilience = ResilienceConfig {
+        wake_reset_delay: Duration::from_millis(100),
+        ..ResilienceConfig::default()
+    };
+    let manager = DownloadManager::with_resilience(repo, resilience)
+        .await
+        .unwrap();
+
+    let task = manager
+        .create_task(CreateTaskRequest {
+            url: format!("http://{addr}/wake.bin"),
+            filename: Some("wake.bin".into()),
+            save_dir: Some(dir.path().to_path_buf()),
+            headers: BTreeMap::new(),
+            threads: Some(2),
+            speed_limit_bps: None,
+            checksum_algo: None,
+            checksum_expected: None,
+            kind_override: None,
+            meta: Default::default(),
+            min_split_size: None,
+        })
+        .await
+        .unwrap();
+
+    // Wait until real progress has been written, then simulate system sleep/wake reset.
+    loop {
+        let (t, _) = manager.get_task(&task.id).await.unwrap();
+        if t.downloaded_bytes >= 1024 * 1024 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    post_wake.store(true, Ordering::Release);
+    manager.trigger_network_reset().await.unwrap();
+
+    let finished = manager.wait_for_task(&task.id).await.unwrap();
+    assert_eq!(finished.status, TaskStatus::Completed);
+    assert!(
+        manager.client_rebuild_count() >= 1,
+        "L4 wake reset must rebuild the entire reqwest::Client connection pool"
+    );
+
+    let starts = post_wake_starts.lock().unwrap().clone();
+    assert!(
+        !starts.is_empty(),
+        "workers must reconnect cleanly after L4 wake reset"
+    );
+    assert!(
+        starts.iter().all(|&s| s > 0),
+        "post-wake reconnects must resume from non-zero flushed offsets, got {starts:?}"
     );
 
     let actual_sha = compute_file_checksum(&finished.file_path, ChecksumAlgo::Sha256)

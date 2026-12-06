@@ -21,7 +21,7 @@ velox-resolver = { path = "crates/velox-resolver" }
 velox-rpc = { path = "crates/velox-rpc" }
 
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "json", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "socks", "json", "gzip", "brotli", "deflate"] }
 m3u8-rs = "6"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }

@@ -138,6 +138,12 @@ impl CompositeLimiter {
         self.task.acquire(bytes).await;
         self.global.acquire(bytes).await;
     }
+
+    /// Returns `true` when either global or per-task bandwidth limiting is active.
+    /// Used by the L3 Stall Watchdog to prevent false-positive eviction on intentionally throttled downloads.
+    pub fn is_rate_limited(&self) -> bool {
+        self.global.current_limit().is_some() || self.task.current_limit().is_some()
+    }
 }
 
 #[cfg(test)]

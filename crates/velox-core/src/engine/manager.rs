@@ -15,7 +15,10 @@ use crate::engine::scheduler::DEFAULT_MIN_SPLIT_SIZE;
 use crate::engine::task_runner::{execute_task, ActiveTaskState};
 use crate::error::{CoreError, Result};
 use crate::filename::{deduplicate_path, part_path_for, sanitize_filename};
-use crate::http::{build_http_client, probe_http_url, HttpClientConfig, HttpProbeResult};
+use crate::http::{
+    probe_http_url, spawn_wake_detector, ClientPool, HttpClientConfig, HttpProbeResult,
+    ResilienceConfig,
+};
 use crate::io::remove_file_if_exists;
 use crate::limiter::RateLimiter;
 use crate::protocol::{detect_protocol, ProtocolKind};
@@ -108,39 +111,52 @@ struct RunningEntry {
 }
 
 /// Core download manager coordinating tasks, global rate limiting, SQLite persistence,
-/// crash recovery, and 200ms throttled progress broadcasts.
+/// 4-layer network resilience (L1-L4), crash recovery, and 200ms throttled progress broadcasts.
 #[derive(Clone)]
 pub struct DownloadManager {
     repo: SqliteRepo,
     settings: Arc<RwLock<AppSettings>>,
-    client: Arc<RwLock<reqwest::Client>>,
+    client_pool: ClientPool,
+    resilience: ResilienceConfig,
+    net_reset_tx: broadcast::Sender<()>,
     global_limiter: RateLimiter,
     running: Arc<Mutex<HashMap<String, RunningEntry>>>,
     last_stealing: Arc<Mutex<HashMap<String, u64>>>,
+    last_stall_evictions: Arc<Mutex<HashMap<String, u64>>>,
     events: broadcast::Sender<EngineEvent>,
     ticker_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DownloadManager {
     pub async fn new(repo: SqliteRepo) -> Result<Self> {
+        Self::with_resilience(repo, ResilienceConfig::default()).await
+    }
+
+    pub async fn with_resilience(repo: SqliteRepo, resilience: ResilienceConfig) -> Result<Self> {
         let settings = repo.load_settings().await?;
         let client_cfg = client_config_from_settings(&settings);
-        let client = build_http_client(&client_cfg)?;
+        let client_pool = ClientPool::new(client_cfg)?;
         let global_limiter = RateLimiter::new(settings.global_speed_limit_bps);
         let (events, _) = broadcast::channel(256);
+        let (net_reset_tx, _) = broadcast::channel(32);
+        let ticker_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let manager = Self {
             repo,
             settings: Arc::new(RwLock::new(settings)),
-            client: Arc::new(RwLock::new(client)),
+            client_pool,
+            resilience,
+            net_reset_tx,
             global_limiter,
             running: Arc::new(Mutex::new(HashMap::new())),
             last_stealing: Arc::new(Mutex::new(HashMap::new())),
+            last_stall_evictions: Arc::new(Mutex::new(HashMap::new())),
             events,
-            ticker_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ticker_cancel,
         };
 
         manager.spawn_progress_broadcaster();
+        manager.spawn_system_wake_monitor();
         Ok(manager)
     }
 
@@ -161,7 +177,21 @@ impl DownloadManager {
     }
 
     pub async fn http_client(&self) -> reqwest::Client {
-        self.client.read().await.clone()
+        self.client_pool.get().await
+    }
+
+    /// L4: Destroy the old `reqwest::Client` connection pool & stale DNS cache,
+    /// swap in a brand-new resilient client, and notify all active workers to reconnect
+    /// from their exact durable offsets.
+    pub async fn trigger_network_reset(&self) -> Result<()> {
+        self.client_pool.rebuild().await?;
+        let _ = self.net_reset_tx.send(());
+        Ok(())
+    }
+
+    /// Total number of times the HTTP client pool was rebuilt (wake/network reset/stalls/settings).
+    pub fn client_rebuild_count(&self) -> u64 {
+        self.client_pool.rebuild_count()
     }
 
     pub async fn settings(&self) -> AppSettings {
@@ -170,11 +200,10 @@ impl DownloadManager {
 
     pub async fn update_settings(&self, new_settings: AppSettings) -> Result<AppSettings> {
         let cfg = client_config_from_settings(&new_settings);
-        let new_client = build_http_client(&cfg)?;
+        self.client_pool.update_config(cfg).await?;
         self.global_limiter
             .set_limit(new_settings.global_speed_limit_bps);
 
-        *self.client.write().await = new_client;
         *self.settings.write().await = new_settings.clone();
         self.repo.save_settings(new_settings.clone()).await?;
         Ok(new_settings)
@@ -364,7 +393,7 @@ impl DownloadManager {
                 .lock()
                 .map_err(|_| CoreError::InvalidState("running table lock poisoned".into()))?;
             if let Some(entry) = guard.remove(task_id) {
-                entry.state.cancel.store(true, Ordering::Release);
+                entry.state.trigger_cancel();
                 Some(entry.join_handle)
             } else {
                 None
@@ -536,6 +565,20 @@ impl DownloadManager {
             .unwrap_or(0)
     }
 
+    /// Return the total number of L2/L3 dead or stalled connections evicted for a task.
+    pub fn task_stall_evictions(&self, task_id: &str) -> u64 {
+        if let Ok(guard) = self.running.lock() {
+            if let Some(entry) = guard.get(task_id) {
+                return entry.state.stall_evictions.load(Ordering::Acquire);
+            }
+        }
+        self.last_stall_evictions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(task_id).copied())
+            .unwrap_or(0)
+    }
+
     /// Graceful shutdown: cancel all workers so they flush memory buffers, await checkpoints,
     /// and run a final SQLite WAL checkpoint.
     pub async fn shutdown(&self) {
@@ -547,7 +590,7 @@ impl DownloadManager {
             guard
                 .drain()
                 .map(|(_, entry)| {
-                    entry.state.cancel.store(true, Ordering::Release);
+                    entry.state.trigger_cancel();
                     entry.join_handle
                 })
                 .collect()
@@ -567,11 +610,14 @@ impl DownloadManager {
     ) -> Result<()> {
         let active = Arc::new(ActiveTaskState::new(&task));
         let repo = self.repo.clone();
-        let client = self.http_client().await;
+        let client_pool = self.client_pool.clone();
         let global_limiter = self.global_limiter.clone();
         let running = Arc::clone(&self.running);
         let last_stealing = Arc::clone(&self.last_stealing);
+        let last_stall_evictions = Arc::clone(&self.last_stall_evictions);
         let events = self.events.clone();
+        let resilience = self.resilience.clone();
+        let net_reset_tx = self.net_reset_tx.clone();
         let task_id = task.id.clone();
 
         let join_handle = tokio::spawn({
@@ -580,18 +626,25 @@ impl DownloadManager {
             async move {
                 let outcome = execute_task(
                     repo.clone(),
-                    client,
+                    client_pool,
                     global_limiter,
                     task,
                     chunks,
                     Arc::clone(&active),
                     min_split_size,
+                    resilience,
+                    net_reset_tx,
                 )
                 .await;
 
                 let stealing = active.stealing_count.load(Ordering::Acquire);
                 if let Ok(mut map) = last_stealing.lock() {
                     map.insert(task_id_inner.clone(), stealing);
+                }
+
+                let stalls = active.stall_evictions.load(Ordering::Acquire);
+                if let Ok(mut map) = last_stall_evictions.lock() {
+                    map.insert(task_id_inner.clone(), stalls);
                 }
 
                 if let Err(err) = outcome {
@@ -626,6 +679,19 @@ impl DownloadManager {
         let _ = guard.values().next().map(|e| e.min_split_size);
 
         Ok(())
+    }
+
+    fn spawn_system_wake_monitor(&self) {
+        let manager = self.clone();
+        let cancel = Arc::clone(&self.ticker_cancel);
+        drop(spawn_wake_detector(cancel, move || {
+            let mgr = manager.clone();
+            async move {
+                if let Err(err) = mgr.trigger_network_reset().await {
+                    tracing::warn!(error = %err, "failed to rebuild HTTP client on system wake");
+                }
+            }
+        }));
     }
 
     fn spawn_progress_broadcaster(&self) {

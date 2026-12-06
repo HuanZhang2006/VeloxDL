@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{broadcast, Notify};
 use velox_storage::{
     sanitize_text, ChunkRecord, SqliteRepo, TaskCheckpoint, TaskKind, TaskRecord, TaskStatus,
 };
@@ -11,6 +12,7 @@ use crate::engine::worker::{run_multi_worker, run_single_stream_download, MultiW
 use crate::error::{CoreError, Result};
 use crate::hls::{download_hls_stream, HlsDownloadOptions, HlsProgress};
 use crate::http::backoff::AdaptiveConcurrency;
+use crate::http::{ClientPool, ResilienceConfig};
 use crate::io::{finalize_part_file, RandomAccessFile};
 use crate::limiter::{CompositeLimiter, RateLimiter};
 
@@ -20,6 +22,7 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 pub struct ActiveTaskState {
     pub task_id: String,
     pub cancel: Arc<AtomicBool>,
+    pub cancel_notify: Arc<Notify>,
     pub task_limiter: RateLimiter,
     pub downloaded_counter: Arc<AtomicU64>,
     pub total_bytes: Arc<AtomicU64>,
@@ -27,6 +30,7 @@ pub struct ActiveTaskState {
     pub scheduler: Arc<Mutex<Option<Arc<ChunkScheduler>>>>,
     pub concurrency: Arc<Mutex<Option<Arc<AdaptiveConcurrency>>>>,
     pub stealing_count: Arc<AtomicU64>,
+    pub stall_evictions: Arc<AtomicU64>,
 }
 
 impl ActiveTaskState {
@@ -34,6 +38,7 @@ impl ActiveTaskState {
         Self {
             task_id: task.id.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
             task_limiter: RateLimiter::new(task.speed_limit_bps),
             downloaded_counter: Arc::new(AtomicU64::new(task.downloaded_bytes)),
             total_bytes: Arc::new(AtomicU64::new(task.total_bytes.unwrap_or(0))),
@@ -41,7 +46,13 @@ impl ActiveTaskState {
             scheduler: Arc::new(Mutex::new(None)),
             concurrency: Arc::new(Mutex::new(None)),
             stealing_count: Arc::new(AtomicU64::new(0)),
+            stall_evictions: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn trigger_cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn snapshot_chunks(&self) -> Vec<ChunkRecord> {
@@ -75,22 +86,26 @@ pub struct TaskRunOutcome {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub stealing_count: u64,
+    pub stall_evictions: u64,
     pub checksum_actual: Option<String>,
     pub error_message: Option<String>,
     pub error_code: Option<u16>,
 }
 
-/// Execute a single download task (`HttpMulti`, `HttpSingle`, or `Hls`) with periodic
-/// 1-second SQLite WAL checkpoints, clean cancellation/pause handling, atomic rename,
-/// and optional streaming checksum verification.
+/// Execute a single download task (`HttpMulti`, `HttpSingle`, or `Hls`) with 4-layer
+/// network resilience, periodic 1-second SQLite WAL checkpoints, clean cancellation/pause
+/// handling, atomic rename, and optional streaming checksum verification.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_task(
     repo: SqliteRepo,
-    client: reqwest::Client,
+    client_pool: ClientPool,
     global_limiter: RateLimiter,
     mut task: TaskRecord,
     existing_chunks: Vec<ChunkRecord>,
     active: Arc<ActiveTaskState>,
     min_split_size: u64,
+    resilience: ResilienceConfig,
+    net_reset_tx: broadcast::Sender<()>,
 ) -> Result<TaskRunOutcome> {
     let effective_url = task.final_url.clone().unwrap_or_else(|| task.url.clone());
     let limiter = CompositeLimiter::new(global_limiter, active.task_limiter.clone());
@@ -105,7 +120,7 @@ pub async fn execute_task(
             })?;
             run_http_multi(
                 &repo,
-                client,
+                client_pool,
                 &task,
                 &effective_url,
                 total,
@@ -113,25 +128,31 @@ pub async fn execute_task(
                 limiter,
                 &active,
                 min_split_size,
+                resilience,
+                net_reset_tx,
             )
             .await
         }
         TaskKind::HttpSingle => {
             let file = RandomAccessFile::open_or_create(&task.part_path, task.total_bytes).await?;
             let written = run_single_stream_download(
-                client,
+                client_pool,
                 &effective_url,
                 &task.headers,
                 file.clone(),
                 limiter,
                 Arc::clone(&active.downloaded_counter),
+                resilience,
+                net_reset_tx.subscribe(),
                 Arc::clone(&active.cancel),
+                Arc::clone(&active.cancel_notify),
             )
             .await?;
             file.sync_data().await?;
             Ok((written, task.total_bytes.or(Some(written)), 0))
         }
         TaskKind::Hls => {
+            let client = client_pool.get().await;
             let progress = HlsProgress {
                 downloaded_bytes: Arc::clone(&active.downloaded_counter),
                 ..HlsProgress::default()
@@ -153,6 +174,8 @@ pub async fn execute_task(
             "DashMux/Ytdlp tasks are orchestrated by velox-resolver".into(),
         )),
     };
+
+    let stall_evictions = active.stall_evictions.load(Ordering::Acquire);
 
     match run_result {
         Ok((downloaded, total_opt, stealing_count)) => {
@@ -186,6 +209,7 @@ pub async fn execute_task(
                 downloaded_bytes: downloaded,
                 total_bytes: task.total_bytes,
                 stealing_count,
+                stall_evictions,
                 checksum_actual,
                 error_message: None,
                 error_code: None,
@@ -208,6 +232,7 @@ pub async fn execute_task(
                 downloaded_bytes: downloaded,
                 total_bytes: task.total_bytes,
                 stealing_count: active.stealing_count.load(Ordering::Acquire),
+                stall_evictions,
                 checksum_actual: None,
                 error_message: None,
                 error_code: None,
@@ -236,6 +261,7 @@ pub async fn execute_task(
                 downloaded_bytes: downloaded,
                 total_bytes: task.total_bytes,
                 stealing_count: active.stealing_count.load(Ordering::Acquire),
+                stall_evictions,
                 checksum_actual: None,
                 error_message: Some(safe_msg),
                 error_code: Some(status),
@@ -269,6 +295,7 @@ pub async fn execute_task(
                 downloaded_bytes: downloaded,
                 total_bytes: task.total_bytes,
                 stealing_count: active.stealing_count.load(Ordering::Acquire),
+                stall_evictions,
                 checksum_actual: None,
                 error_message: Some(safe_msg),
                 error_code: code,
@@ -280,7 +307,7 @@ pub async fn execute_task(
 #[allow(clippy::too_many_arguments)]
 async fn run_http_multi(
     repo: &SqliteRepo,
-    client: reqwest::Client,
+    client_pool: ClientPool,
     task: &TaskRecord,
     effective_url: &str,
     total_bytes: u64,
@@ -288,6 +315,8 @@ async fn run_http_multi(
     limiter: CompositeLimiter,
     active: &Arc<ActiveTaskState>,
     min_split_size: u64,
+    resilience: ResilienceConfig,
+    net_reset_tx: broadcast::Sender<()>,
 ) -> Result<(u64, Option<u64>, u64)> {
     let worker_count = decide_worker_count(total_bytes, task.threads);
 
@@ -335,7 +364,7 @@ async fn run_http_multi(
         async move {
             let mut ticker = tokio::time::interval(CHECKPOINT_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await; // skip immediate tick
+            ticker.tick().await;
             let mut last_persisted = scheduler.downloaded_bytes();
             while !stop.load(Ordering::Acquire) {
                 ticker.tick().await;
@@ -359,20 +388,31 @@ async fn run_http_multi(
         }
     });
 
+    let worker_speeds: Arc<Vec<AtomicU64>> = Arc::new(
+        (0..worker_count as usize)
+            .map(|_| AtomicU64::new(0))
+            .collect(),
+    );
+
     let worker_ctx = Arc::new(MultiWorkerContext {
-        client,
+        client_pool,
         url: effective_url.to_string(),
         headers: task.headers.clone(),
         file: file.clone(),
         scheduler: Arc::clone(&scheduler),
         limiter,
         concurrency,
+        resilience,
+        net_reset_tx,
         cancel: Arc::clone(&active.cancel),
+        cancel_notify: Arc::clone(&active.cancel_notify),
         fatal_error: Arc::clone(&fatal_error),
+        worker_speeds,
+        stall_evictions: Arc::clone(&active.stall_evictions),
     });
 
     let mut handles = Vec::with_capacity(worker_count as usize);
-    for idx in 0..worker_count {
+    for idx in 0..worker_count as usize {
         let ctx = Arc::clone(&worker_ctx);
         handles.push(tokio::spawn(async move {
             run_multi_worker(ctx, idx).await;

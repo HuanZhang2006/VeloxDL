@@ -18,6 +18,12 @@ pub enum CoreError {
         retry_after_secs: Option<u64>,
     },
 
+    #[error("connection stalled or half-open: {reason}")]
+    ConnectionStalled { reason: String },
+
+    #[error("network reset triggered (system wake or pool rebuild)")]
+    NetworkReset,
+
     #[error("unsupported protocol '{protocol}': {hint}")]
     UnsupportedProtocol { protocol: String, hint: String },
 
