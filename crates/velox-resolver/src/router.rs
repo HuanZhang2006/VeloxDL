@@ -323,7 +323,7 @@ async fn run_dash_mux_pipeline(
     let video_task = manager
         .create_task(CreateTaskRequest {
             url: video_url,
-            filename: Some("video_track.mp4".into()),
+            filename: Some("video_track.bin".into()),
             save_dir: Some(stage_dir.clone()),
             headers: headers.clone(),
             threads: Some(video_threads),
@@ -339,7 +339,7 @@ async fn run_dash_mux_pipeline(
     let audio_task = manager
         .create_task(CreateTaskRequest {
             url: audio_url,
-            filename: Some("audio_track.m4a".into()),
+            filename: Some("audio_track.bin".into()),
             save_dir: Some(stage_dir.clone()),
             headers,
             threads: Some(audio_threads),

@@ -94,7 +94,7 @@ describe("video floating button overlay helpers", () => {
     expect(dashPayload.video_url).toBe("https://cdn.example.com/v.mp4");
     expect(dashPayload.audio_url).toBe("https://cdn.example.com/a.m4a");
     expect(dashPayload.filename).toBe("Demo_ 4K _ Video_.mp4");
-    expect(dashPayload.headers.Cookie).toBe("sid=123");
+    expect(dashPayload.headers.Cookie).toBeUndefined();
     expect(dashPayload.headers.Referer).toBe("https://video.example.com/");
 
     const hlsOpt: MediaFormatOption = {

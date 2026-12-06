@@ -94,10 +94,14 @@ export function buildMediaTaskPayload(
   option: MediaFormatOption,
   browserHeaders: Record<string, string>,
 ): SendDownloadPayload {
-  const mergedHeaders: Record<string, string> = {
-    ...browserHeaders,
-    ...option.headers,
-  };
+  // Prefer yt-dlp's format-specific headers without leaking webpage Cookies or
+  // overriding yt-dlp's User-Agent on signed cross-domain CDN URLs (e.g. googlevideo.com).
+  const mergedHeaders: Record<string, string> = { ...option.headers };
+  const hasReferer = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === "referer");
+  if (!hasReferer && browserHeaders.Referer && !/youtube\.com|youtu\.be/i.test(media.webpage_url)) {
+    mergedHeaders.Referer = browserHeaders.Referer;
+  }
+
   const safeBaseTitle = media.title.replace(/[<>:"/\\|?*]+/g, "_").trim() || "video";
   const filename = `${safeBaseTitle}.${option.ext || "mp4"}`;
   const meta = {

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -126,21 +126,268 @@ impl RawYtdlpFormat {
     }
 }
 
+/// RAII temporary Netscape cookie jar deleted automatically once `yt-dlp` completes.
+struct TempCookieFile {
+    path: PathBuf,
+}
+
+impl TempCookieFile {
+    fn create_from_header(url: &str, cookie_header: &str) -> Option<Self> {
+        let content = format_netscape_cookies(url, cookie_header)?;
+        let path = std::env::temp_dir().join(format!(
+            "veloxdl_cookies_{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, content).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Some(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Convert a browser `Cookie` header string into Netscape HTTP Cookie File format
+/// accepted by `yt-dlp --cookies <file>` (never using deprecated `--add-header Cookie:...`).
+pub fn format_netscape_cookies(url: &str, cookie_header: &str) -> Option<String> {
+    let host = extract_host(url)?;
+    let domain = root_cookie_domain(&host);
+    let secure = if url.trim().to_ascii_lowercase().starts_with("https://") {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+
+    let mut lines = String::from("# Netscape HTTP Cookie File\n");
+    let mut count = 0usize;
+    for pair in cookie_header.split(';') {
+        let trimmed = pair.trim();
+        let Some((name, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || name.contains('\t') || value.contains('\n') || value.contains('\r') {
+            continue;
+        }
+        lines.push_str(&format!(
+            "{domain}\tTRUE\t/\t{secure}\t0\t{name}\t{value}\n"
+        ));
+        count += 1;
+    }
+
+    if count == 0 {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
+fn extract_host(raw_url: &str) -> Option<String> {
+    let without_scheme = raw_url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw_url.trim());
+    let authority = without_scheme.split('/').next()?;
+    let host = authority.split('@').next_back()?.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn root_cookie_domain(host: &str) -> String {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2 {
+        format!(".{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        host.to_string()
+    }
+}
+
+fn is_youtube_url(url: &str) -> bool {
+    let Some(host) = extract_host(url) else {
+        return false;
+    };
+    host == "youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host.ends_with(".youtube-nocookie.com")
+}
+
+/// Detect an installed JavaScript runtime (`deno`, `node`, or `bun`) for `yt-dlp --js-runtimes`
+/// so YouTube EJS signature/n-challenge extraction unlocks full 4K/2K/1080p streams.
+fn detect_js_runtime() -> Option<String> {
+    let candidates: &[(&str, &str)] = &[("deno", "deno"), ("node", "node"), ("bun", "bun")];
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for &(runtime_name, bin_base) in candidates {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(exe_name(bin_base));
+                if candidate.is_file() {
+                    return Some(format!("{runtime_name}:{}", candidate.display()));
+                }
+            }
+        }
+    }
+
+    // Fallback to common default installation locations when GUI process PATH is minimal.
+    #[cfg(windows)]
+    let fallback_paths: &[(&str, &str)] = &[
+        ("node", r"C:\Program Files\nodejs\node.exe"),
+        ("node", r"C:\Program Files (x86)\nodejs\node.exe"),
+    ];
+    #[cfg(target_os = "macos")]
+    let fallback_paths: &[(&str, &str)] = &[
+        ("deno", "/opt/homebrew/bin/deno"),
+        ("node", "/opt/homebrew/bin/node"),
+        ("node", "/usr/local/bin/node"),
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let fallback_paths: &[(&str, &str)] = &[
+        ("deno", "/usr/local/bin/deno"),
+        ("node", "/usr/bin/node"),
+        ("node", "/usr/local/bin/node"),
+    ];
+
+    for &(runtime_name, raw_path) in fallback_paths {
+        let p = Path::new(raw_path);
+        if p.is_file() {
+            return Some(format!("{runtime_name}:{}", p.display()));
+        }
+    }
+
+    None
+}
+
+fn exe_name(base: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("{base}.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        base.to_string()
+    }
+}
+
 /// Run `yt-dlp -J --no-playlist` under `ProcessGuard` and parse its JSON metadata.
+///
+/// Key protections:
+/// - Automatically wires `--js-runtimes` (`deno`/`node`/`bun`) when available so YouTube EJS unlocks all formats.
+/// - Passes `--ignore-no-formats-error` so `-J` never fails on default format selection when dumping metadata.
+/// - Never passes deprecated `--add-header Cookie:...` or overrides `yt-dlp`'s own internal `User-Agent`.
+/// - On YouTube, runs cleanly without browser cookies first and falls back to a temporary Netscape `--cookies`
+///   file only when authentication/age verification is required; on other sites with cookies, passes Netscape `--cookies`.
 pub async fn extract_media_info(
     ytdlp_path: &Path,
     url: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<MediaInfo> {
-    let mut cmd = Command::new(ytdlp_path);
-    cmd.args(["-J", "--no-playlist", "--no-warnings"]);
+    let cookie_header = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty());
 
+    let youtube = is_youtube_url(url);
+
+    // On YouTube, try unauthenticated extraction first so Chrome session cookies don't trigger PO-token/format loss.
+    if youtube {
+        match run_ytdlp_once(ytdlp_path, url, headers, None).await {
+            Ok(info) if !info.options.is_empty() => return Ok(info),
+            Ok(empty_info) => {
+                if let Some(cookie) = cookie_header {
+                    if let Ok(authed) = run_ytdlp_once(ytdlp_path, url, headers, Some(cookie)).await
+                    {
+                        if !authed.options.is_empty() {
+                            return Ok(authed);
+                        }
+                    }
+                }
+                return Ok(empty_info);
+            }
+            Err(first_err) => {
+                if let Some(cookie) = cookie_header {
+                    if let Ok(authed) = run_ytdlp_once(ytdlp_path, url, headers, Some(cookie)).await
+                    {
+                        if !authed.options.is_empty() {
+                            return Ok(authed);
+                        }
+                    }
+                }
+                return Err(first_err);
+            }
+        }
+    }
+
+    // Non-YouTube sites (e.g. Bilibili 1080p/4K, member sites): pass clean Netscape cookie file if cookies exist.
+    match run_ytdlp_once(ytdlp_path, url, headers, cookie_header).await {
+        Ok(info) => Ok(info),
+        Err(err) if cookie_header.is_some() => {
+            // Retry without cookies in case site cookies are stale.
+            run_ytdlp_once(ytdlp_path, url, headers, None)
+                .await
+                .or(Err(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_ytdlp_once(
+    ytdlp_path: &Path,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    cookie_header: Option<&str>,
+) -> Result<MediaInfo> {
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args([
+        "-J",
+        "--no-playlist",
+        "--no-warnings",
+        "--ignore-no-formats-error",
+    ]);
+
+    if let Some(js_rt) = detect_js_runtime() {
+        cmd.arg("--js-runtimes").arg(js_rt);
+    }
+
+    // Keep temporary Netscape cookie file alive only for the duration of this yt-dlp invocation.
+    let _cookie_guard = match cookie_header {
+        Some(raw_cookie) => {
+            let file = TempCookieFile::create_from_header(url, raw_cookie);
+            if let Some(ref f) = file {
+                cmd.arg("--cookies").arg(f.path());
+            }
+            file
+        }
+        None => None,
+    };
+
+    // Forward safe non-auth headers (never raw Cookie header, and never override yt-dlp's own User-Agent).
+    let youtube = is_youtube_url(url);
     for (k, v) in headers {
         let lower = k.to_ascii_lowercase();
+        if lower == "cookie" || lower == "user-agent" || lower == "host" || lower == "range" {
+            continue;
+        }
         if lower == "referer" {
-            cmd.arg("--referer").arg(v);
-        } else if lower == "user-agent" {
-            cmd.arg("--user-agent").arg(v);
+            if !youtube {
+                cmd.arg("--referer").arg(v);
+            }
         } else {
             cmd.arg("--add-header").arg(format!("{k}:{v}"));
         }
@@ -180,9 +427,20 @@ pub fn parse_ytdlp_json(
         .unwrap_or_else(|| "Untitled Media".to_string());
     let webpage_url = raw.webpage_url.unwrap_or_else(|| fallback_url.to_string());
 
+    // Start from yt-dlp's own stream headers; only inherit Referer if yt-dlp omitted it
+    // (never copy webpage Cookie or desktop User-Agent onto signed cross-domain CDN URLs).
     let mut base_headers = raw.http_headers.clone();
-    for (k, v) in user_headers {
-        base_headers.insert(k.clone(), v.clone());
+    if !base_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("referer"))
+        && !is_youtube_url(&webpage_url)
+    {
+        if let Some((_, ref_val)) = user_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        {
+            base_headers.insert("Referer".to_string(), ref_val.clone());
+        }
     }
 
     let valid_formats: Vec<&RawYtdlpFormat> = raw
@@ -375,7 +633,7 @@ pub fn parse_ytdlp_json(
         }
     }
 
-    // Sort video options: highest height -> MP4 preference -> H.264 preference -> larger bitrate/size.
+    // Sort video options: highest height -> MP4 preference -> H.264 preference -> larger size.
     options.sort_by(|a, b| {
         b.height
             .unwrap_or(0)
@@ -512,6 +770,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn converts_cookie_header_into_netscape_cookie_jar() {
+        let jar = format_netscape_cookies(
+            "https://www.bilibili.com/video/BV1xx",
+            "SESSDATA=abc123; buvid3=xyz",
+        )
+        .unwrap();
+        assert!(jar.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(jar.contains(".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\tabc123\n"));
+        assert!(jar.contains(".bilibili.com\tTRUE\t/\tTRUE\t0\tbuvid3\txyz\n"));
+
+        assert!(is_youtube_url(
+            "https://www.youtube.com/watch?v=wdeyPau3sos"
+        ));
+        assert!(is_youtube_url("https://youtu.be/wdeyPau3sos"));
+        assert!(!is_youtube_url("https://www.bilibili.com/video/BV1xx"));
+    }
+
+    #[test]
     fn parses_single_stream_ytdlp_fixture() {
         let fixture = r#"{
             "title": "Sample Single Stream Talk",
@@ -640,7 +916,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(info.title, "4K Nature Documentary");
-        // Best option should be 4K MP4 (H.264) paired with M4A (140)
         assert_eq!(info.recommended_option_id.as_deref(), Some("dash:401+140"));
         assert_eq!(info.options[0].ext, "mp4");
         assert_eq!(info.options[0].height, Some(2160));
@@ -654,7 +929,6 @@ mod tests {
             } if video_url.contains("2160p_mp4") && audio_url.contains("audio_aac")
         ));
 
-        // Audio-only option must be present at the end.
         let audio_opt = info.options.last().unwrap();
         assert!(audio_opt.is_audio_only);
         assert_eq!(audio_opt.id, "audio:140");

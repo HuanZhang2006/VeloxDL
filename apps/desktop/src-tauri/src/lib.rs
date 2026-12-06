@@ -305,7 +305,13 @@ pub fn run() {
                 let mut opened_ids: HashSet<String> = HashSet::new();
                 while let Ok(evt) = complete_rx.recv().await {
                     if let EngineEvent::TaskUpdated { task, .. } = evt {
-                        if task.status == TaskStatus::Completed
+                        let is_internal_mux_stage = task
+                            .save_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(".velox_mux_"));
+                        if !is_internal_mux_stage
+                            && task.status == TaskStatus::Completed
                             && auto_open_mgr.settings().await.auto_open_on_complete
                             && opened_ids.insert(task.id.clone())
                         {
