@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #F7F8FA;
+  --bg-sidebar: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-surface-hover: #F3F4F6;
+  --bg-elevated: #FFFFFF;
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --text-primary: #111827;
+  --text-secondary: #6B7280;
+  --text-muted: #9CA3AF;
+  --accent-active: #6366F1;
+  --accent-active-soft: rgba(99, 102, 241, 0.12);
+  --accent-complete: #10B981;
+  --accent-complete-soft: rgba(16, 185, 129, 0.12);
+  --accent-paused: #F59E0B;
+  --accent-paused-soft: rgba(245, 158, 11, 0.12);
+  --accent-error: #EF4444;
+  --accent-error-soft: rgba(239, 68, 68, 0.10);
+  --track-bg: rgba(0, 0, 0, 0.07);
+}
+
+.dark {
+  --bg-canvas: #0B0C0F;
+  --bg-sidebar: #111318;
+  --bg-surface: #171A21;
+  --bg-surface-hover: #1D212B;
+  --bg-elevated: #1B1F28;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #F3F4F6;
+  --text-secondary: #8B92A5;
+  --text-muted: #62697B;
+  --accent-active: #6366F1;
+  --accent-active-soft: rgba(99, 102, 241, 0.18);
+  --accent-complete: #10B981;
+  --accent-complete-soft: rgba(16, 185, 129, 0.16);
+  --accent-paused: #F59E0B;
+  --accent-paused-soft: rgba(245, 158, 11, 0.16);
+  --accent-error: #EF4444;
+  --accent-error-soft: rgba(239, 68, 68, 0.15);
+  --track-bg: rgba(255, 255, 255, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border-subtle);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.transition-fast {
+  transition: all 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Ultra-thin native-feel custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+@keyframes velox-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.animate-indeterminate {
+  animation: velox-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}

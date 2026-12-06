@@ -1,0 +1,27 @@
+[package]
+name = "velox-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velox-core.workspace = true
+velox-storage.workspace = true
+velox-resolver.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+hex.workspace = true
+subtle.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+tempfile.workspace = true
+sha2.workspace = true

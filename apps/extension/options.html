@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VeloxDL Companion — Options</title>
+    <style>
+      :root {
+        --bg: #0b0c0f;
+        --surface: #171a21;
+        --border: rgba(255, 255, 255, 0.08);
+        --text: #f3f4f6;
+        --muted: #8b92a5;
+        --accent: #6366f1;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        display: flex;
+        justify-content: center;
+        padding: 32px 16px;
+      }
+      .container { width: 100%; max-width: 540px; }
+      h1 { font-size: 18px; margin: 0 0 4px; }
+      p.sub { color: var(--muted); margin: 0 0 20px; font-size: 12.5px; }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 5px; }
+      input[type="text"], input[type="password"], input[type="number"], textarea {
+        width: 100%;
+        background: #0b0c0f;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        color: var(--text);
+        padding: 8px 10px;
+        font-size: 12.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      textarea { min-height: 76px; resize: vertical; }
+      .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      .check-row { display: flex; align-items: center; justify-content: space-between; }
+      .actions { display: flex; gap: 10px; align-items: center; padding-top: 4px; }
+      button {
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--text);
+        border-radius: 8px;
+        padding: 8px 14px;
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      #status { font-size: 12px; color: var(--muted); margin-left: auto; }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <h1>VeloxDL Companion Settings</h1>
+      <p class="sub">Connect this browser extension to your local VeloxDL desktop app or headless daemon.</p>
+
+      <form id="options-form" class="card">
+        <div class="check-row">
+          <div>
+            <div style="font-weight: 500;">Enable Automatic Download Takeover</div>
+            <div style="font-size: 11.5px; color: var(--muted);">Falls back seamlessly to Chrome when VeloxDL is offline</div>
+          </div>
+          <input id="enabled" type="checkbox" />
+        </div>
+
+        <div class="row">
+          <div>
+            <label for="rpcPort">Local RPC Port (127.0.0.1)</label>
+            <input id="rpcPort" type="number" min="1024" max="65535" />
+          </div>
+          <div>
+            <label for="minSizeMb">Min Takeover Size (MB)</label>
+            <input id="minSizeMb" type="number" min="0" step="0.5" />
+          </div>
+        </div>
+
+        <div>
+          <label for="rpcToken">RPC Bearer Token (from VeloxDL Settings → Browser Extension)</label>
+          <input id="rpcToken" type="password" placeholder="Paste 64-character hex token…" />
+        </div>
+
+        <div>
+          <label for="excludedExtensions">Excluded File Extensions (comma-separated)</label>
+          <input id="excludedExtensions" type="text" placeholder="html, htm, crx, torrent" />
+        </div>
+
+        <div>
+          <label for="excludedDomains">Excluded Domains (one per line)</label>
+          <textarea id="excludedDomains" placeholder="localhost&#10;127.0.0.1&#10;internal.corp"></textarea>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="primary">Save Settings</button>
+          <button type="button" id="test-btn">Test Connection</button>
+          <span id="status"></span>
+        </div>
+      </form>
+    </div>
+
+    <script type="module" src="/src/options/index.ts"></script>
+  </body>
+</html>

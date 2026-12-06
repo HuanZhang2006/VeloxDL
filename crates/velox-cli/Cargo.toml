@@ -1,0 +1,30 @@
+[package]
+name = "velox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velox"
+path = "src/main.rs"
+
+[dependencies]
+velox-core.workspace = true
+velox-storage.workspace = true
+velox-resolver.workspace = true
+velox-rpc.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,42 @@
+# Rust / Cargo build outputs
+/target
+**/target
+**/*.rs.bk
+
+# Tauri generated schemas
+apps/desktop/src-tauri/gen/
+
+# Node / pnpm / frontend build outputs
+**/node_modules
+**/dist
+**/.vite
+*.tsbuildinfo
+
+# VeloxDL runtime & database artifacts
+**/*.dlpart
+**/*.hls_stage/
+*.db
+*.db-shm
+*.db-wal
+rpc.token
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+pnpm-debug.log*
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
